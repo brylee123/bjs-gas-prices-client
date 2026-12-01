@@ -12,7 +12,7 @@ from aiohttp import ClientError, ClientSession, ClientTimeout
 from .hours import FuelHours, decode_fuel_hours
 
 _HOSTS = {"www.bjs.com", "bjs.com"}
-_CLUB_PATH = re.compile(r"/cl/([a-z0-9]+(?:-[a-z0-9]+)*)/([0-9]{1,8})/?")
+_CLUB_PATH = re.compile(r"/cl/([a-z0-9]+(?:(?:-|%20)[a-z0-9]+)*)/([0-9]{1,8})/?")
 _API = "https://eisapi.bjs.com/api/v1/fuelprice/clubnum"
 _GRADES = {"1": "regular", "3": "premium", "4": "diesel"}
 _DIRECTORY_API = (
@@ -205,7 +205,8 @@ class GasPriceClient:
     async def async_get_station(self, url: str) -> StationPrices:
         """Fetch prices from the club number in an official BJ's URL."""
         slug, number = normalize_station_url(url).split("/")[-3:-1]
-        return await self.async_get_club_prices(number, slug.replace("-", " ").title())
+        name = slug.replace("%20", " ").replace("-", " ").title()
+        return await self.async_get_club_prices(number, name)
 
     async def async_get_club_prices(self, number: str, name: str) -> StationPrices:
         """Fetch prices by club number and preserve the supplied club name."""
