@@ -1,6 +1,6 @@
 """Fetch fuel prices from BJ's official gas service."""
 
-from asyncio import TimeoutError
+from asyncio import Semaphore, TimeoutError, gather
 from dataclasses import dataclass
 from decimal import Decimal
 import json
@@ -8,6 +8,8 @@ import re
 from urllib.parse import urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
+
+from .hours import FuelHours, decode_fuel_hours
 
 _HOSTS = {"www.bjs.com", "bjs.com"}
 _CLUB_PATH = re.compile(r"/cl/([a-z0-9]+(?:-[a-z0-9]+)*)/([0-9]{1,8})/?")
@@ -17,6 +19,8 @@ _DIRECTORY_API = (
     "https://api.bjs.com/digital/live/apis/v1.0/clublocatorpage/statetowns/10201"
 )
 _TIMEOUT = ClientTimeout(total=20)
+_FUEL_CHECK_TIMEOUT = ClientTimeout(total=5)
+_FUEL_CHECK_CONCURRENCY = 6
 
 
 class GasPriceError(Exception):
@@ -29,6 +33,10 @@ class InvalidStationURL(GasPriceError):
 
 class StationDataError(GasPriceError):
     """The response is missing usable fuel prices."""
+
+
+class NoFuelPrices(StationDataError):
+    """BJ's has no currently published price for this club."""
 
 
 class StationConnectionError(GasPriceError):
@@ -86,7 +94,7 @@ def _decode_prices(body: str) -> dict[str, Decimal]:
         if amount.is_finite() and 0 < amount < 1000:
             prices[_GRADES[sku]] = amount.quantize(Decimal("0.001"))
     if not prices:
-        raise StationDataError("No published fuel prices were found for this club")
+        raise NoFuelPrices("No published fuel prices were found for this club")
     return prices
 
 
@@ -137,6 +145,63 @@ class GasPriceClient:
         """Fetch BJ's state and club list."""
         return _decode_directory(await self._async_get(_DIRECTORY_API))
 
+    async def async_filter_fuel_clubs(
+        self, clubs: tuple[Club, ...]
+    ) -> tuple[tuple[Club, ...], bool]:
+        """Return clubs with published prices and whether every check completed."""
+        slots = Semaphore(_FUEL_CHECK_CONCURRENCY)
+
+        async def has_fuel(club: Club) -> bool | None:
+            async with slots:
+                try:
+                    _decode_prices(
+                        await self._async_get(
+                            f"{_API}/{club.number}", timeout=_FUEL_CHECK_TIMEOUT
+                        )
+                    )
+                except NoFuelPrices:
+                    return False
+                except GasPriceError:
+                    return None
+            return True
+
+        results = await gather(*(has_fuel(club) for club in clubs))
+        return (
+            tuple(club for club, found in zip(clubs, results) if found is True),
+            None not in results,
+        )
+
+    async def async_get_fuel_hours(
+        self, number: str, *, url: str | None = None, name: str | None = None
+    ) -> FuelHours:
+        """Read the official club page's fuel schedule and time zone."""
+        if not re.fullmatch(r"[0-9]{1,8}", number) or not int(number):
+            raise StationDataError("Expected a positive club number")
+        club_id = int(number)
+        fallback = f"https://www.bjs.com/cl/club/{club_id:04d}/"
+        if url is not None:
+            url = normalize_station_url(url)
+            if int(url.split("/")[-2]) != club_id:
+                raise StationDataError("The URL does not match the requested club")
+        elif name:
+            slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+            if slug:
+                url = f"https://www.bjs.com/cl/{slug}/{club_id:04d}/"
+
+        if url and url != fallback:
+            try:
+                return await self._async_get_hours_from_page(url, str(club_id))
+            except StationDataError:
+                pass
+        return await self._async_get_hours_from_page(fallback, str(club_id))
+
+    async def _async_get_hours_from_page(self, url: str, club_id: str) -> FuelHours:
+        html = await self._async_get(url)
+        try:
+            return decode_fuel_hours(html, club_id)
+        except (ValueError, KeyError, TypeError, AttributeError) as err:
+            raise StationDataError("BJ's fuel hours could not be verified") from err
+
     async def async_get_station(self, url: str) -> StationPrices:
         """Fetch prices from the club number in an official BJ's URL."""
         slug, number = normalize_station_url(url).split("/")[-3:-1]
@@ -156,11 +221,11 @@ class GasPriceClient:
             diesel=prices.get("diesel"),
         )
 
-    async def _async_get(self, url: str) -> str:
+    async def _async_get(self, url: str, *, timeout: ClientTimeout = _TIMEOUT) -> str:
         """Fetch a response from a known BJ's endpoint."""
         try:
             async with self._session.get(
-                url, timeout=_TIMEOUT, allow_redirects=False
+                url, timeout=timeout, allow_redirects=False
             ) as response:
                 if response.status in (404, 410):
                     raise StationDataError("BJ's could not find the requested data")
